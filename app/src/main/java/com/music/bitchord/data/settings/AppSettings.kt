@@ -1846,6 +1846,7 @@ object AppSettings {
     }
 
     fun setKaraokeFeature(value: Boolean) {
+        if (value) com.music.bitchord.playback.karaoke.KaraokeDevice.resetVerdict()
         karaokeFeature.value = value
         if (!value) karaokeEnabled.value = false
         prefs.edit().putBoolean(KEY_KARAOKE_FEATURE, value).apply()

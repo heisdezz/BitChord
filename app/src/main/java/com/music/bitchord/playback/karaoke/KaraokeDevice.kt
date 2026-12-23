@@ -4,6 +4,9 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.os.PowerManager
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import com.music.bitchord.BuildConfig
 import com.music.bitchord.playback.smart.AutomixModels
@@ -13,16 +16,17 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Whether this phone can run Karaoke: the stem separator ([StemSeparator]) works a 7.8 s
- * segment of a song ahead of the playhead in ~0.85 GB, and has to stay ahead of playback.
- * A flagship does that with room to spare; a mid-range phone usually can't keep up, and a
- * phone with little memory would have the app killed under it.
+ * segment of a song ahead of the playhead in ~0.85 GB on 2 threads, and has to stay close
+ * to real time.
  *
- * Two steps. A phone short of memory or cores is turned away at once ([mayRun]), before
- * its user downloads a model it can't use. Any other phone is timed on the first full
- * window it works out ([record]): one that prepares song faster than [MIN_SPEED] times
- * real time passes, a slower one is told Karaoke needs a faster phone and its model is
- * deleted. The verdict is kept until the app is updated, since a new version may run the
- * model faster.
+ * Two steps. A device short of memory, cores, or 64-bit support is turned away at once
+ * ([mayRun]), before its user downloads a model it can't use. Any other device is timed on
+ * the windows it works out ([record]): a window at or above [MIN_SPEED] times real time
+ * passes immediately, while a cold first window or a thermally/power-throttled window never
+ * condemns the device. Only [SLOW_WINDOWS_BEFORE_UNSUPPORTED] consecutive slow warm,
+ * unthrottled windows mark the device too slow and delete its model. The verdict is kept
+ * until the app version, model, or check revision changes, or the user toggles Karaoke back
+ * on in Settings ([resetVerdict]).
  */
 object KaraokeDevice {
     enum class Verdict { Unknown, Capable, TooSlow }
@@ -39,46 +43,135 @@ object KaraokeDevice {
         private set
 
     private var prefs: SharedPreferences? = null
+    private var powerManager: PowerManager? = null
+    private var warmedUp = false
+    private var consecutiveSlowWindows = 0
 
+    @Synchronized
     fun install(context: Context) {
         val manager = context.getSystemService(ActivityManager::class.java)
         val memory = ActivityManager.MemoryInfo().also { manager?.getMemoryInfo(it) }
-        mayRun = manager != null &&
-            !manager.isLowRamDevice &&
-            memory.totalMem >= MIN_MEMORY_BYTES &&
-            Runtime.getRuntime().availableProcessors() >= MIN_CORES &&
-            Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
+        powerManager = context.getSystemService(PowerManager::class.java)
+        val cores = cpuCoreCount()
+        mayRun = manager != null && isHardwareCapable(
+            isLowRamDevice = manager.isLowRamDevice,
+            totalMemBytes = memory.totalMem,
+            cpuCores = cores,
+            has64BitAbi = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty(),
+        )
         val stored = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).also { prefs = it }
-        // Timed again when the app or the model changes: either may run faster.
+        // Timed again when the app, the model, or the check itself changes.
         val timedHere = stored.getInt(KEY_VERSION, -1) == BuildConfig.VERSION_CODE &&
-            stored.getString(KEY_MODEL, null) == AutomixModels.STEMS.fileName
+            stored.getString(KEY_MODEL, null) == AutomixModels.STEMS.fileName &&
+            stored.getInt(KEY_CHECK_REVISION, 0) == CHECK_REVISION
+        warmedUp = false
+        consecutiveSlowWindows = 0
         _verdict.value = if (timedHere) {
             Verdict.entries.getOrNull(stored.getInt(KEY_VERDICT, 0)) ?: Verdict.Unknown
         } else {
             Verdict.Unknown
         }
         _unsupported.value = !mayRun || _verdict.value == Verdict.TooSlow
-        Log.i(TAG, "memory ${memory.totalMem / 1_000_000} MB, ${Runtime.getRuntime().availableProcessors()} cores: " +
+        Log.i(TAG, "memory ${memory.totalMem / 1_000_000} MB, $cores cores: " +
             "may run $mayRun, verdict ${_verdict.value}")
     }
 
     /**
-     * The first full window's timing: [audioSeconds] of song prepared in [millis]. Settles
-     * the verdict the first time; returns it.
+     * A full window's steady-state timing: [audioSeconds] of song prepared in [millis].
+     * Settles [Verdict.Capable] immediately on a fast window; ignores the cold first window
+     * and any thermally or power-save throttled window before counting consecutive slow ones.
      */
-    fun record(audioSeconds: Double, millis: Long): Verdict {
+    fun record(audioSeconds: Double, millis: Long): Verdict =
+        record(audioSeconds, millis, isThrottled())
+
+    @Synchronized
+    internal fun record(audioSeconds: Double, millis: Long, throttled: Boolean): Verdict {
         if (_verdict.value != Verdict.Unknown) return _verdict.value
         val speed = audioSeconds * 1000.0 / millis.coerceAtLeast(1)
-        val verdict = if (speed >= MIN_SPEED) Verdict.Capable else Verdict.TooSlow
-        Log.i(TAG, "separated ${"%.1f".format(audioSeconds)} s in $millis ms (${"%.2f".format(speed)}x): $verdict")
+        if (speed >= MIN_SPEED) {
+            warmedUp = true
+            consecutiveSlowWindows = 0
+            Log.i(TAG, "separated ${"%.1f".format(audioSeconds)} s in $millis ms (${"%.2f".format(speed)}x): Capable")
+            return persist(Verdict.Capable)
+        }
+        if (!warmedUp) {
+            warmedUp = true
+            Log.i(TAG, "warmup ${"%.1f".format(audioSeconds)} s in $millis ms (${"%.2f".format(speed)}x); waiting for warm window")
+            return Verdict.Unknown
+        }
+        if (throttled) {
+            Log.i(TAG, "throttled ${"%.1f".format(audioSeconds)} s in $millis ms (${"%.2f".format(speed)}x); ignoring sample")
+            return Verdict.Unknown
+        }
+        consecutiveSlowWindows++
+        if (consecutiveSlowWindows < SLOW_WINDOWS_BEFORE_UNSUPPORTED) {
+            Log.i(
+                TAG,
+                "slow window $consecutiveSlowWindows/$SLOW_WINDOWS_BEFORE_UNSUPPORTED: " +
+                    "${"%.1f".format(audioSeconds)} s in $millis ms (${"%.2f".format(speed)}x)",
+            )
+            return Verdict.Unknown
+        }
+        Log.i(TAG, "separated ${"%.1f".format(audioSeconds)} s in $millis ms (${"%.2f".format(speed)}x): TooSlow")
+        return persist(Verdict.TooSlow)
+    }
+
+    /** Clears a previous [Verdict.TooSlow] so the user can retry after toggling Karaoke back on. */
+    @Synchronized
+    fun resetVerdict() {
+        warmedUp = false
+        consecutiveSlowWindows = 0
+        if (_verdict.value == Verdict.TooSlow) {
+            _verdict.value = Verdict.Unknown
+            _unsupported.value = !mayRun
+            prefs?.edit()?.remove(KEY_VERDICT)?.apply()
+        }
+    }
+
+    internal fun isHardwareCapable(
+        isLowRamDevice: Boolean,
+        totalMemBytes: Long,
+        cpuCores: Int,
+        has64BitAbi: Boolean,
+    ): Boolean = !isLowRamDevice &&
+        totalMemBytes >= MIN_MEMORY_BYTES &&
+        cpuCores >= MIN_CORES &&
+        has64BitAbi
+
+    @Synchronized
+    internal fun resetForTest(mayRun: Boolean = true, verdict: Verdict = Verdict.Unknown) {
+        prefs = null
+        powerManager = null
+        warmedUp = false
+        consecutiveSlowWindows = 0
+        this.mayRun = mayRun
         _verdict.value = verdict
-        _unsupported.value = verdict == Verdict.TooSlow
+        _unsupported.value = !mayRun || verdict == Verdict.TooSlow
+    }
+
+    private fun persist(verdict: Verdict): Verdict {
+        _verdict.value = verdict
+        _unsupported.value = !mayRun || verdict == Verdict.TooSlow
         prefs?.edit()
             ?.putInt(KEY_VERDICT, verdict.ordinal)
             ?.putInt(KEY_VERSION, BuildConfig.VERSION_CODE)
             ?.putString(KEY_MODEL, AutomixModels.STEMS.fileName)
+            ?.putInt(KEY_CHECK_REVISION, CHECK_REVISION)
             ?.apply()
         return verdict
+    }
+
+    private fun cpuCoreCount(): Int {
+        // Prefer configured CPUs so cores parked or hidden by background cpusets during startup don't disqualify the device.
+        val configured = runCatching { Os.sysconf(OsConstants._SC_NPROCESSORS_CONF).toInt() }.getOrDefault(0)
+        return maxOf(configured, Runtime.getRuntime().availableProcessors())
+    }
+
+    private fun isThrottled(): Boolean {
+        val power = powerManager ?: return false
+        if (power.isPowerSaveMode) return true
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            power.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
     }
 
     private const val TAG = "KaraokeDevice"
@@ -86,16 +179,21 @@ object KaraokeDevice {
     private const val KEY_VERDICT = "verdict"
     private const val KEY_VERSION = "version"
     private const val KEY_MODEL = "model"
+    private const val KEY_CHECK_REVISION = "check_revision"
+    private const val CHECK_REVISION = 2
 
-    /** An 8 GB phone reports a little under 8e9 bytes, what the system keeps for itself taken off. */
-    private const val MIN_MEMORY_BYTES = 7_000_000_000L
-    private const val MIN_CORES = 8
+    /** Separates 4 GB+ devices (~3.4–3.95 GB after carveout) from 2–3 GB low-RAM phones. */
+    internal const val MIN_MEMORY_BYTES = 3_200_000_000L
+    /** StemSeparator runs on 2 threads, so 4/6/7/8+ core SoCs are all eligible. */
+    internal const val MIN_CORES = 4
 
     /**
-     * How much faster than playback Karaoke has to prepare song on its first, cool window.
-     * Minutes of it heat a phone up: a Galaxy S25 charging at the same time slowed to ~55%
-     * of its first window's speed. A phone has to stay above 1x through that, so its first
-     * window has to manage nearly twice playback.
+     * Near-real-time steady-state floor (~8.1 s budget per 7.3 s step) after warmup.
+     * Avoids rejecting capable devices running around 1.0–1.75x real time while still
+     * turning away genuinely slow devices that fall far behind playback.
      */
-    private const val MIN_SPEED = 1.8
+    internal const val MIN_SPEED = 0.9
+
+    /** Consecutive slow warm, unthrottled windows required before marking the device too slow. */
+    internal const val SLOW_WINDOWS_BEFORE_UNSUPPORTED = 2
 }

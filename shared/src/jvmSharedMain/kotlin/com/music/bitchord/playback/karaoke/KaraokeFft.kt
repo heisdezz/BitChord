@@ -14,6 +14,7 @@ internal object KaraokeFft {
 
     private val COS = FloatArray(SIZE / 2) { cos(2 * PI * it / SIZE).toFloat() }
     private val SIN = FloatArray(SIZE / 2) { sin(2 * PI * it / SIZE).toFloat() }
+    private val NEG_SIN = FloatArray(SIZE / 2) { -SIN[it] }
     private val REVERSED = IntArray(SIZE).also { table ->
         var j = 0
         for (i in 1 until SIZE) {
@@ -35,16 +36,17 @@ internal object KaraokeFft {
                 t = im[i]; im[i] = im[j]; im[j] = t
             }
         }
-        val sign = if (inverse) 1f else -1f
+        val sinTable = if (inverse) SIN else NEG_SIN
         var length = 2
         while (length <= SIZE) {
             val half = length / 2
             val stride = SIZE / length
             var start = 0
             while (start < SIZE) {
+                var tw = 0
                 for (k in 0 until half) {
-                    val wr = COS[k * stride]
-                    val wi = sign * SIN[k * stride]
+                    val wr = COS[tw]
+                    val wi = sinTable[tw]
                     val a = start + k
                     val b = a + half
                     val tr = re[b] * wr - im[b] * wi
@@ -53,6 +55,7 @@ internal object KaraokeFft {
                     im[b] = im[a] - ti
                     re[a] += tr
                     im[a] += ti
+                    tw += stride
                 }
                 start += length
             }

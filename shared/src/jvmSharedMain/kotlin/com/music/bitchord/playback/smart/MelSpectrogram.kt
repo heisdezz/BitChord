@@ -93,6 +93,7 @@ object MelSpectrogram {
      */
     fun resample(samples: FloatArray, inputRate: Double, outputRate: Double = sampleRate): FloatArray? {
         if (!available || samples.isEmpty() || inputRate <= 0 || outputRate <= 0) return null
+        if (kotlin.math.abs(inputRate - outputRate) < 1e-6) return samples
         return nativeResample(samples, inputRate, outputRate).takeIf { it.isNotEmpty() }
     }
 

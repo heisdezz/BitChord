@@ -92,23 +92,23 @@ class KaraokeMasks(context: Context) {
             // A whole copy that won't decode here: past its end, unless it's the first window.
             ?: return if (!copy.complete) Result.NotYet else if (index > 0) Result.PastEnd else Result.Failed
         val (pcm, realStart) = decoded
-        val decodedAt = System.currentTimeMillis() // TEMP-TIMING
         val left = MelSpectrogram.resample(pcm.left, pcm.sampleRate, TrackMasks.MODEL_RATE) ?: return Result.Failed
         val right = MelSpectrogram.resample(pcm.right, pcm.sampleRate, TrackMasks.MODEL_RATE) ?: return Result.Failed
-        Log.i(TAG, "TEMP-TIMING decode ${decodedAt - began} ms, resample ${System.currentTimeMillis() - decodedAt} ms at ${pcm.sampleRate}")
+        val prepMs = System.currentTimeMillis() - began
         val wanted = ((minOf(end, item.durationSeconds.takeIf { it > 0 } ?: end) - realStart) *
             TrackMasks.MODEL_RATE).toInt()
         // Short of what was asked for with more still to download: the rest isn't on disk yet.
         if (!copy.complete && left.size < wanted * 0.98) return Result.NotYet
         val samples = minOf(left.size, StemSeparator.SEGMENT_SAMPLES)
         if (samples == 0) return if (index > 0) Result.PastEnd else Result.Failed
-        val result = separator.separate(left.copyOf(samples), right.copyOf(samples))
+        val segLeft = if (left.size == samples) left else left.copyOf(samples)
+        val segRight = if (right.size == samples) right else right.copyOf(samples)
+        val result = separator.separate(segLeft, segRight)
             ?: return Result.Failed.also { Log.w(TAG, "No stems for ${item.id} window $index") }
-        // The first full window decides whether this phone can keep up (KaraokeDevice): each
-        // takes the playhead TrackMasks.STEP_SECONDS further, and costs its decode as well as
-        // the model. One that can't loses the model, and the service turns Karaoke off.
+        // Exclude one-time ORT session creation (measured before result.millis inside separator.separate),
+        // keeping only steady-state decode, resample, STFT, inference, and share computation.
         if (samples >= StemSeparator.SEGMENT_SAMPLES * 0.9 &&
-            KaraokeDevice.record(TrackMasks.STEP_SECONDS, System.currentTimeMillis() - began) ==
+            KaraokeDevice.record(TrackMasks.STEP_SECONDS, prepMs + result.millis) ==
             KaraokeDevice.Verdict.TooSlow
         ) {
             AutomixModels.deleteKaraoke()
