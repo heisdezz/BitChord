@@ -61,16 +61,16 @@ class KaraokeDeviceTest {
     }
 
     @Test
-    fun `two consecutive slow warm unthrottled windows settle TooSlow`() {
+    fun `two consecutive slow warm unthrottled windows settle advisory TooSlow without blocking device`() {
         // Cold warmup window
         assertEquals(Verdict.Unknown, KaraokeDevice.record(7.3, 12_000L, throttled = false))
         assertFalse(KaraokeDevice.unsupported.value)
         // First slow warm window
         assertEquals(Verdict.Unknown, KaraokeDevice.record(7.3, 12_000L, throttled = false))
         assertFalse(KaraokeDevice.unsupported.value)
-        // Second consecutive slow warm window
+        // Second consecutive slow warm window records TooSlow but keeps unsupported false on capable hardware
         assertEquals(Verdict.TooSlow, KaraokeDevice.record(7.3, 12_000L, throttled = false))
-        assertTrue(KaraokeDevice.unsupported.value)
+        assertFalse(KaraokeDevice.unsupported.value)
     }
 
     @Test
@@ -88,9 +88,9 @@ class KaraokeDeviceTest {
     }
 
     @Test
-    fun `resetVerdict clears TooSlow only when hardware mayRun`() {
+    fun `resetVerdict clears TooSlow while unsupported reflects only hardware capability`() {
         KaraokeDevice.resetForTest(mayRun = true, verdict = Verdict.TooSlow)
-        assertTrue(KaraokeDevice.unsupported.value)
+        assertFalse(KaraokeDevice.unsupported.value)
         KaraokeDevice.resetVerdict()
         assertEquals(Verdict.Unknown, KaraokeDevice.verdict.value)
         assertFalse(KaraokeDevice.unsupported.value)
@@ -100,5 +100,14 @@ class KaraokeDeviceTest {
         KaraokeDevice.resetVerdict()
         assertEquals(Verdict.Unknown, KaraokeDevice.verdict.value)
         assertTrue(KaraokeDevice.unsupported.value)
+    }
+
+    @Test
+    fun `inferenceThreadsFor scales between 2 and 4 threads`() {
+        assertEquals(2, KaraokeDevice.inferenceThreadsFor(4))
+        assertEquals(3, KaraokeDevice.inferenceThreadsFor(6))
+        assertEquals(3, KaraokeDevice.inferenceThreadsFor(7))
+        assertEquals(4, KaraokeDevice.inferenceThreadsFor(8))
+        assertEquals(4, KaraokeDevice.inferenceThreadsFor(12))
     }
 }

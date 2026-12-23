@@ -34,9 +34,9 @@ class KaraokeMasks(context: Context) {
     private val resolver = context.applicationContext.contentResolver
     private val separator = StemSeparator(
         modelPath = { AutomixModels.path(AutomixModels.STEMS) },
-        // Two threads: on a Galaxy S25 one ran a segment at 1.8x real time, two at 3x, and
-        // four were no faster than two.
-        threads = 2,
+        // Scales 2–4 threads based on configured cores so chips with 4+ performance cores
+        // (such as Snapdragon 778G's 4× Cortex-A78) can run faster.
+        threads = KaraokeDevice.inferenceThreads(),
     )
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
@@ -107,12 +107,9 @@ class KaraokeMasks(context: Context) {
             ?: return Result.Failed.also { Log.w(TAG, "No stems for ${item.id} window $index") }
         // Exclude one-time ORT session creation (measured before result.millis inside separator.separate),
         // keeping only steady-state decode, resample, STFT, inference, and share computation.
-        if (samples >= StemSeparator.SEGMENT_SAMPLES * 0.9 &&
-            KaraokeDevice.record(TrackMasks.STEP_SECONDS, prepMs + result.millis) ==
-            KaraokeDevice.Verdict.TooSlow
-        ) {
-            AutomixModels.deleteKaraoke()
-            return Result.Failed
+        // Runtime timing is advisory: do not delete the model or fail the window.
+        if (samples >= StemSeparator.SEGMENT_SAMPLES * 0.9) {
+            KaraokeDevice.record(TrackMasks.STEP_SECONDS, prepMs + result.millis)
         }
         return Result.Ready(TrackMasks.Window(realStart, result.stems))
     }

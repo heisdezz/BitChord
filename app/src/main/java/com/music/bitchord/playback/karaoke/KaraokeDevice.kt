@@ -34,7 +34,10 @@ object KaraokeDevice {
     private val _verdict = MutableStateFlow(Verdict.Unknown)
     val verdict: StateFlow<Verdict> = _verdict.asStateFlow()
 
-    /** Karaoke is out of reach here: too little memory or too few cores, or timed too slow. */
+    /**
+     * Karaoke is out of reach here: too little memory, too few cores, low-RAM, or 32-bit only.
+     * Runtime timing ([verdict]) is advisory and no longer locks the user out or deletes the model.
+     */
     private val _unsupported = MutableStateFlow(false)
     val unsupported: StateFlow<Boolean> = _unsupported.asStateFlow()
 
@@ -71,10 +74,18 @@ object KaraokeDevice {
         } else {
             Verdict.Unknown
         }
-        _unsupported.value = !mayRun || _verdict.value == Verdict.TooSlow
+        _unsupported.value = !mayRun
         Log.i(TAG, "memory ${memory.totalMem / 1_000_000} MB, $cores cores: " +
-            "may run $mayRun, verdict ${_verdict.value}")
+            "may run $mayRun, verdict ${_verdict.value}, threads ${inferenceThreads()}")
     }
+
+    /**
+     * Thread count for [StemSeparator]: uses up to 4 threads on 8-core SoCs (like Snapdragon 778G
+     * with 4× Cortex-A78 performance cores) while staying at 2 on 4-core devices.
+     */
+    fun inferenceThreads(): Int = inferenceThreadsFor(cpuCoreCount())
+
+    internal fun inferenceThreadsFor(cpuCores: Int): Int = (cpuCores / 2).coerceIn(2, 4)
 
     /**
      * A full window's steady-state timing: [audioSeconds] of song prepared in [millis].
@@ -112,11 +123,11 @@ object KaraokeDevice {
             )
             return Verdict.Unknown
         }
-        Log.i(TAG, "separated ${"%.1f".format(audioSeconds)} s in $millis ms (${"%.2f".format(speed)}x): TooSlow")
+        Log.i(TAG, "separated ${"%.1f".format(audioSeconds)} s in $millis ms (${"%.2f".format(speed)}x): TooSlow (advisory)")
         return persist(Verdict.TooSlow)
     }
 
-    /** Clears a previous [Verdict.TooSlow] so the user can retry after toggling Karaoke back on. */
+    /** Clears a previous [Verdict.TooSlow] so the user's device is re-timed after toggling Karaoke back on. */
     @Synchronized
     fun resetVerdict() {
         warmedUp = false
@@ -146,12 +157,12 @@ object KaraokeDevice {
         consecutiveSlowWindows = 0
         this.mayRun = mayRun
         _verdict.value = verdict
-        _unsupported.value = !mayRun || verdict == Verdict.TooSlow
+        _unsupported.value = !mayRun
     }
 
     private fun persist(verdict: Verdict): Verdict {
         _verdict.value = verdict
-        _unsupported.value = !mayRun || verdict == Verdict.TooSlow
+        _unsupported.value = !mayRun
         prefs?.edit()
             ?.putInt(KEY_VERDICT, verdict.ordinal)
             ?.putInt(KEY_VERSION, BuildConfig.VERSION_CODE)
@@ -180,20 +191,19 @@ object KaraokeDevice {
     private const val KEY_VERSION = "version"
     private const val KEY_MODEL = "model"
     private const val KEY_CHECK_REVISION = "check_revision"
-    private const val CHECK_REVISION = 2
+    private const val CHECK_REVISION = 3
 
     /** Separates 4 GB+ devices (~3.4–3.95 GB after carveout) from 2–3 GB low-RAM phones. */
     internal const val MIN_MEMORY_BYTES = 3_200_000_000L
-    /** StemSeparator runs on 2 threads, so 4/6/7/8+ core SoCs are all eligible. */
+    /** StemSeparator runs on 2–4 threads, so 4/6/7/8+ core SoCs are all eligible. */
     internal const val MIN_CORES = 4
 
     /**
      * Near-real-time steady-state floor (~8.1 s budget per 7.3 s step) after warmup.
-     * Avoids rejecting capable devices running around 1.0–1.75x real time while still
-     * turning away genuinely slow devices that fall far behind playback.
+     * Recorded as an advisory verdict only; never blocks playback or deletes the model.
      */
     internal const val MIN_SPEED = 0.9
 
-    /** Consecutive slow warm, unthrottled windows required before marking the device too slow. */
+    /** Consecutive slow warm, unthrottled windows required before logging [Verdict.TooSlow]. */
     internal const val SLOW_WINDOWS_BEFORE_UNSUPPORTED = 2
 }
